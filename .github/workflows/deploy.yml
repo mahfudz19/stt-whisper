@@ -1,0 +1,88 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  REGION: asia-southeast2
+  SERVICE_NAME: stt-whisper
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ENV_VARS
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Test
+        run: |
+          pip install -q -r requirements.txt pytest httpx
+          python -m pytest test_app.py -q
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Build & Push Image
+        run: |
+          IMAGE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/cloud-run-source-deploy/${{ env.SERVICE_NAME }}:${{ github.sha }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Prepare env.yaml from ENV_VARS environment secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          python3 -c '
+          import os, json, sys
+          data = json.loads(os.environ["SECRETS_JSON"])
+          skip = {"GITHUB_TOKEN", "GCP_PROJECT_ID", "GCP_SA_KEY", "ENV_VARS"}
+          fixed = {"WHISPER_MODEL": "small", "MAX_UPLOAD_MB": "10", "MAX_AUDIO_SECONDS": "300"}
+          env_vars = {**fixed, **{k: str(v).strip() for k, v in data.items() if k not in skip and v}}
+          if "STT_API_KEY" not in env_vars:
+              sys.exit("ERROR: STT_API_KEY belum ada di secrets environment ENV_VARS")
+          with open("env.yaml", "w") as f:
+              json.dump(env_vars, f)
+          '
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy ${{ env.SERVICE_NAME }} \
+            --image "${{ env.IMAGE }}" \
+            --region ${{ env.REGION }} \
+            --platform managed \
+            --allow-unauthenticated \
+            --min-instances 0 \
+            --max-instances 1 \
+            --concurrency 1 \
+            --cpu 1 \
+            --cpu-throttling \
+            --memory 2Gi \
+            --timeout 300 \
+            --env-vars-file env.yaml
+
+      - name: Cleanup old images in Artifact Registry
+        continue-on-error: true
+        if: success()
+        run: |
+          REPO="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/cloud-run-source-deploy/${{ env.SERVICE_NAME }}"
+          for digest in $(gcloud artifacts docker images list "$REPO" --include-tags --format='value(DIGEST)' --filter="-tags:${{ github.sha }}"); do
+            gcloud artifacts docker images delete "${REPO}@${digest}" --delete-tags --quiet || true
+          done
+
+      - name: Cleanup env.yaml
+        if: always()
+        run: rm -f env.yaml

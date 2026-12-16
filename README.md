@@ -30,40 +30,31 @@ curl -H "Authorization: Bearer dev" -F "file=@sample.ogg" -F "language=id" http:
 ```bash
 docker build --platform linux/amd64 -t stt-whisper .
 docker images stt-whisper
-docker run --rm -p 8080:8080 -e STT_API_KEY=dev stt-whisper
+docker run --rm -p 8080:8080 --env-file .env stt-whisper
 ```
 
-## Deploy ke Cloud Run
+## Deploy ke Cloud Run (GitHub Actions)
 
-Buat secret untuk `STT_API_KEY`:
+Deploy dijalankan otomatis oleh [.github/workflows/deploy.yml](.github/workflows/deploy.yml) saat push ke branch `master` atau melalui `workflow_dispatch`.
 
-```bash
-openssl rand -hex 32 | gcloud secrets create stt-api-key --data-file=-
-```
+Setup di GitHub repository (**Settings**):
+1. **Secrets and variables → Actions → Repository secrets**:
+   - `GCP_PROJECT_ID`: ID project GCP
+   - `GCP_SA_KEY`: isi JSON Service Account key (role `Cloud Run Admin`, `Artifact Registry Writer`, `Service Account User`)
+2. **Environments → `ENV_VARS` → Environment secrets**:
+   - `STT_API_KEY`: token bearer untuk endpoint transkripsi
 
-Deploy service:
+Variabel `WHISPER_MODEL=small`, `MAX_UPLOAD_MB=10`, dan `MAX_AUDIO_SECONDS=300` sudah diset otomatis di workflow.
 
-```bash
-gcloud run deploy stt-whisper \
-  --source . \
-  --region asia-southeast2 \
-  --memory 2Gi \
-  --cpu 1 \
-  --concurrency 1 \
-  --min-instances 0 \
-  --max-instances 1 \
-  --timeout 300 \
-  --allow-unauthenticated \
-  --set-env-vars WHISPER_MODEL=small,MAX_UPLOAD_MB=10,MAX_AUDIO_SECONDS=300 \
-  --set-secrets STT_API_KEY=stt-api-key:latest
-```
-
-Catatan:
+Konfigurasi Cloud Run yang diterapkan:
+- Region `asia-southeast2`, Memory `2Gi`, CPU `1`, `--concurrency 1`, `--min-instances 0`, `--max-instances 1`, `--timeout 300`.
 - `--min-instances 0` membuat instance scale to zero; cold start pertama kali memuat model `small` ke memori beberapa detik.
 - `--allow-unauthenticated` dipakai karena 9router hanya mengirim `Authorization: Bearer <STT_API_KEY>`, bukan identity token GCP.
 
-## Integrasi ke 9router & search-job
-1. Di dashboard 9router, buka **Media Providers > Speech To Text > Self-hosted STT**.
-2. Isi **Base URL** dengan URL Cloud Run `stt-whisper` (tanpa `/v1/audio/transcriptions`, sesuaikan jika UI 9router meminta path berbeda).
-3. Isi **API Key** dengan nilai `STT_API_KEY`.
-4. Catat nama model yang diberikan 9router, lalu set `AI_STT_MODEL` di `.env` bot `search-job` ke nama model tersebut.
+## Integrasi ke Bot / Agent
+Panggil langsung endpoint `stt-whisper` dari bot atau agent Anda:
+- **Endpoint:** `POST <URL_SERVICE>/v1/audio/transcriptions`
+- **Header:** `Authorization: Bearer <STT_API_KEY>`
+- **Body (`multipart/form-data`):** `file` (audio), `language` (opsional, default `id`)
+
+*(Catatan: `nine-router` saat ini mengunci endpoint `selfhosted-stt` ke `http://localhost:8080/v1/audio/transcriptions`, sehingga untuk deployment terpisah di Cloud Run lebih praktis memanggil `stt-whisper` langsung.)*
